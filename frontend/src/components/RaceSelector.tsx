@@ -1,21 +1,24 @@
-
-import { seasons, racesBySeason } from "../data/mockData";
+import type { Meeting } from "../services/openf1";
 
 interface RaceSelectorProps {
+  meetings: Meeting[];
   selectedSeason: number;
-  selectedRace: string;
-  onSeasonChange: (season: number) => void;
-  onRaceChange: (race: string) => void;
+  selectedMeetingKey: number | null;
+  onSeasonChange: (year: number) => void;
+  onMeetingChange: (key: number) => void;
+  loading: boolean;
 }
 
-export default function RaceSelector({
-  selectedSeason,
-  selectedRace,
-  onSeasonChange,
-  onRaceChange,
-}: RaceSelectorProps) {
-  const races = racesBySeason[selectedSeason] ?? [];
+const seasons = [2026, 2025, 2024, 2023];
 
+export default function RaceSelector({
+  meetings,
+  selectedSeason,
+  selectedMeetingKey,
+  onSeasonChange,
+  onMeetingChange,
+  loading,
+}: RaceSelectorProps) {
   return (
     <div className="flex flex-wrap items-center gap-4">
       <div className="flex flex-col gap-2">
@@ -26,11 +29,11 @@ export default function RaceSelector({
         <select
           value={selectedSeason}
           onChange={(e) => onSeasonChange(Number(e.target.value))}
-          className="bg-[#14161d] border border-white/10 rounded-lg px-4 py-3 text-white outline-none"
+          className="bg-[#14161d] border border-white/10 rounded-lg px-4 py-3 text-white"
         >
-          {seasons.map((season) => (
-            <option key={season} value={season}>
-              {season}
+          {seasons.map((year) => (
+            <option key={year} value={year}>
+              {year}
             </option>
           ))}
         </select>
@@ -42,13 +45,18 @@ export default function RaceSelector({
         </label>
 
         <select
-          value={selectedRace}
-          onChange={(e) => onRaceChange(e.target.value)}
-          className="bg-[#14161d] border border-white/10 rounded-lg px-4 py-3 text-white outline-none min-w-64"
+          value={selectedMeetingKey ?? ""}
+          onChange={(e) => onMeetingChange(Number(e.target.value))}
+          disabled={loading || meetings.length === 0}
+          className="bg-[#14161d] border border-white/10 rounded-lg px-4 py-3 text-white min-w-64 disabled:opacity-50"
         >
-          {races.map((race) => (
-            <option key={race} value={race}>
-              {race}
+          {meetings.length === 0 && (
+            <option value="">No races available</option>
+          )}
+
+          {meetings.map((meeting) => (
+            <option key={meeting.meeting_key} value={meeting.meeting_key}>
+              {meeting.meeting_name}
             </option>
           ))}
         </select>
