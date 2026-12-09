@@ -1,9 +1,9 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { WheelEvent, PointerEvent } from "react";
+
 import type { Driver, LocationPoint } from "../services/openf1";
 import type { ReplayPosition } from "../hooks/useRaceReplay";
-
 
 interface CircuitMapProps {
   points: LocationPoint[];
@@ -29,9 +29,11 @@ const PADDING = 100;
 function normalizeTeamColor(color?: string | null): string {
   const value = color?.replace("#", "").trim();
 
-  return value && /^[0-9a-fA-F]{6}$/.test(value)
-    ? `#${value}`
-    : "#ffffff";
+  if (value && /^[0-9a-fA-F]{6}$/.test(value)) {
+    return `#${value}`;
+  }
+
+  return "#ffffff";
 }
 
 export default function CircuitMap({
@@ -55,18 +57,18 @@ export default function CircuitMap({
   const [isDragging, setIsDragging] = useState(false);
   const [isFollowing, setIsFollowing] = useState(true);
 
-  // Create a lookup table for driver details.
+  // Map driver numbers to their driver information.
   const driverMap = useMemo(() => {
     const map = new Map<number, Driver>();
 
-    drivers.forEach((driver) => {
+    for (const driver of drivers) {
       map.set(Number(driver.driver_number), driver);
-    });
+    }
 
     return map;
   }, [drivers]);
 
-  // Build the circuit using the available location records.
+  // Build the circuit from the driver with the most location records.
   const mapData = useMemo(() => {
     if (points.length < 2) return null;
 
@@ -81,14 +83,14 @@ export default function CircuitMap({
         continue;
       }
 
-      const driverNumber = Number(position.driverNumber);
-      const group = groups.get(driverNumber) ?? [];
+      // LocationPoint uses driver_number.
+      const driverNumber = Number(point.driver_number);
 
+      const group = groups.get(driverNumber) ?? [];
       group.push(point);
       groups.set(driverNumber, group);
     }
 
-    // Pick the driver with the most location records.
     const referencePoints = [...groups.values()].sort(
       (a, b) => b.length - a.length
     )[0];
@@ -117,12 +119,11 @@ export default function CircuitMap({
       y: (maxY - y) * scale + PADDING,
     });
 
-    // Downsample only for drawing performance.
+    // Downsample the circuit path for rendering performance.
     const sampled = sorted.filter(
       (_, index) => index % 4 === 0
     );
 
-    // Always include the final record.
     const lastPoint = sorted[sorted.length - 1];
 
     if (sampled[sampled.length - 1] !== lastPoint) {
@@ -137,17 +138,21 @@ export default function CircuitMap({
       })
       .join(" ");
 
-    return { path, transform };
+    return {
+      path,
+      transform,
+    };
   }, [points]);
 
-  // Transform replay positions and attach team colors.
+  // Convert replay positions into SVG coordinates and attach team colours.
   const driverPositions = useMemo(() => {
     if (!mapData) return [];
 
     const uniquePositions = new Map<number, RenderedPosition>();
 
     for (const position of positions) {
-      const driverNumber = Number(position.driver_number);
+      // ReplayPosition uses driverNumber (camelCase).
+      const driverNumber = Number(position.driverNumber);
 
       if (
         !Number.isFinite(driverNumber) ||
@@ -175,7 +180,7 @@ export default function CircuitMap({
     return Array.from(uniquePositions.values());
   }, [positions, mapData, driverMap]);
 
-  // Follow the selected driver.
+  // Follow the selected driver during replay.
   useEffect(() => {
     if (!isFollowing || selectedDriver === null) return;
 
@@ -191,6 +196,7 @@ export default function CircuitMap({
     });
   }, [driverPositions, selectedDriver, zoom, isFollowing]);
 
+  // Zoom towards the mouse pointer.
   const handleWheel = (event: WheelEvent<SVGSVGElement>) => {
     event.preventDefault();
     setIsFollowing(false);
@@ -221,6 +227,7 @@ export default function CircuitMap({
     setZoom(nextZoom);
   };
 
+  // Start dragging the circuit.
   const handlePointerDown = (
     event: PointerEvent<SVGSVGElement>
   ) => {
@@ -239,6 +246,7 @@ export default function CircuitMap({
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
+  // Move the circuit.
   const handlePointerMove = (
     event: PointerEvent<SVGSVGElement>
   ) => {
@@ -269,6 +277,7 @@ export default function CircuitMap({
     }
   };
 
+  // Reset zoom and enable driver following.
   const resetView = () => {
     setZoom(1);
     setOffset({ x: 0, y: 0 });
@@ -285,6 +294,7 @@ export default function CircuitMap({
 
   return (
     <div className="relative h-[520px] w-full overflow-hidden rounded-xl bg-[#090d14]">
+      {/* Map controls */}
       <div className="absolute right-4 top-4 z-10 flex gap-2">
         <button
           onClick={() =>
@@ -312,6 +322,7 @@ export default function CircuitMap({
         </button>
       </div>
 
+      {/* Circuit and driver positions */}
       <svg
         ref={svgRef}
         viewBox={`0 0 ${VIEW_SIZE} ${VIEW_SIZE}`}
@@ -327,6 +338,7 @@ export default function CircuitMap({
         <g
           transform={`translate(${offset.x} ${offset.y}) scale(${zoom})`}
         >
+          {/* Circuit outer border */}
           <path
             d={mapData.path}
             fill="none"
@@ -336,6 +348,7 @@ export default function CircuitMap({
             strokeLinejoin="round"
           />
 
+          {/* Circuit centre line */}
           <path
             d={mapData.path}
             fill="none"
@@ -345,6 +358,7 @@ export default function CircuitMap({
             strokeLinejoin="round"
           />
 
+          {/* Driver dots */}
           {driverPositions.map((position) => {
             const selected =
               position.driverNumber === selectedDriver;
