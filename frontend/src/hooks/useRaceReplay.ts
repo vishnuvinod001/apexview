@@ -30,14 +30,21 @@ export function useRaceReplay(points: LocationPoint[]) {
 
   const timeRef = useRef<number | null>(null);
 
-  // Group and sort location records by driver.
+  // Group valid location records by driver.
   const driverData = useMemo(() => {
     const grouped = new Map<number, TimedPoint[]>();
 
     for (const point of points) {
       const time = new Date(point.date).getTime();
 
-      if (!Number.isFinite(time)) continue;
+      if (
+        !Number.isFinite(time) ||
+        !Number.isFinite(point.x) ||
+        !Number.isFinite(point.y) ||
+        !Number.isFinite(point.z)
+      ) {
+        continue;
+      }
 
       const driverPoints = grouped.get(point.driver_number) ?? [];
 
@@ -58,13 +65,13 @@ export function useRaceReplay(points: LocationPoint[]) {
     return grouped;
   }, [points]);
 
-  // Determine replay boundaries from actual recorded data.
+  // Determine replay boundaries.
   const timeBounds = useMemo(() => {
     let start = Infinity;
     let end = -Infinity;
 
     for (const driverPoints of driverData.values()) {
-      if (driverPoints.length === 0) continue;
+      if (!driverPoints.length) continue;
 
       start = Math.min(start, driverPoints[0].time);
       end = Math.max(end, driverPoints[driverPoints.length - 1].time);
@@ -80,7 +87,7 @@ export function useRaceReplay(points: LocationPoint[]) {
   const startTime = timeBounds.start;
   const endTime = timeBounds.end;
 
-  // Reset replay when a new session is loaded.
+  // Reset replay when a new session loads.
   useEffect(() => {
     setIsPlaying(false);
     setPlaybackSpeed(1);
@@ -89,13 +96,13 @@ export function useRaceReplay(points: LocationPoint[]) {
     setCurrentTime(startTime);
   }, [startTime, endTime]);
 
-  // Find a driver's interpolated position at a timestamp.
+  // Find a driver's position at a timestamp.
   const getPositionAtTime = useCallback(
     (driverPoints: TimedPoint[], timestamp: number) => {
       let low = 0;
       let high = driverPoints.length - 1;
 
-      if (driverPoints.length === 0) return null;
+      if (!driverPoints.length) return null;
 
       while (low <= high) {
         const middle = Math.floor((low + high) / 2);
@@ -117,7 +124,7 @@ export function useRaceReplay(points: LocationPoint[]) {
 
       const gap = after.time - before.time;
 
-      // Avoid displaying stale positions across large data gaps.
+      // Avoid interpolation across exceptionally large gaps.
       if (gap <= 0 || gap > 10000) return null;
 
       const progress = (timestamp - before.time) / gap;
@@ -131,7 +138,7 @@ export function useRaceReplay(points: LocationPoint[]) {
     []
   );
 
-  // Calculate every driver's position at the shared replay timestamp.
+  // Calculate all driver positions at the shared replay time.
   const positions = useMemo<ReplayPosition[]>(() => {
     if (currentTime === null) return [];
 
@@ -167,11 +174,11 @@ export function useRaceReplay(points: LocationPoint[]) {
       const delta = now - previousFrame;
       previousFrame = now;
 
-      // Update React state at approximately 30 FPS.
       if (now - lastUpdate >= 33) {
         lastUpdate = now;
 
         const current = timeRef.current ?? startTime;
+
         const next = Math.min(
           current + delta * playbackSpeed,
           endTime
@@ -210,11 +217,7 @@ export function useRaceReplay(points: LocationPoint[]) {
   }, []);
 
   const togglePlay = useCallback(() => {
-    if (isPlaying) {
-      pause();
-    } else {
-      play();
-    }
+    isPlaying ? pause() : play();
   }, [isPlaying, play, pause]);
 
   const seek = useCallback(

@@ -1,21 +1,37 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { WheelEvent, PointerEvent } from "react";
-
 import type { Driver, LocationPoint } from "../services/openf1";
 import type { ReplayPosition } from "../hooks/useRaceReplay";
+
 
 interface CircuitMapProps {
   points: LocationPoint[];
   positions: ReplayPosition[];
   drivers: Driver[];
   selectedDriver: number | null;
-  onDriverSelect: (number: number) => void;
+  onDriverSelect: (driverNumber: number) => void;
 }
 
-interface TrackPoint {
+interface MapPoint {
   x: number;
   y: number;
+}
+
+interface RenderedPosition extends MapPoint {
+  driverNumber: number;
+  color: string;
+}
+
+const VIEW_SIZE = 1100;
+const PADDING = 100;
+
+function normalizeTeamColor(color?: string | null): string {
+  const value = color?.replace("#", "").trim();
+
+  return value && /^[0-9a-fA-F]{6}$/.test(value)
+    ? `#${value}`
+    : "#ffffff";
 }
 
 export default function CircuitMap({
@@ -26,279 +42,346 @@ export default function CircuitMap({
   onDriverSelect,
 }: CircuitMapProps) {
   const svgRef = useRef<SVGSVGElement>(null);
-  const previousDriver = useRef<number | null>(null);
+
+  const dragRef = useRef({
+    x: 0,
+    y: 0,
+    offsetX: 0,
+    offsetY: 0,
+  });
 
   const [zoom, setZoom] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
-  const [dragging, setDragging] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
   const [isFollowing, setIsFollowing] = useState(true);
-  const [lastPointer, setLastPointer] = useState({ x: 0, y: 0 });
 
-  const referenceDriver = drivers[0]?.driver_number;
+  // Create a lookup table for driver details.
+  const driverMap = useMemo(() => {
+    const map = new Map<number, Driver>();
 
-  // Build the circuit from recorded reference-driver coordinates.
-  const mapData = useMemo(() => {
-    if (!points.length || referenceDriver === undefined) return null;
-
-    const referencePoints = points
-      .filter((p) => p.driver_number === referenceDriver)
-      .sort((a, b) => a.date.localeCompare(b.date));
-
-    if (referencePoints.length < 2) return null;
-
-    const minX = Math.min(...referencePoints.map((p) => p.x));
-    const maxX = Math.max(...referencePoints.map((p) => p.x));
-    const minY = Math.min(...referencePoints.map((p) => p.y));
-    const maxY = Math.max(...referencePoints.map((p) => p.y));
-
-    const padding = 100;
-    const scale = 900 / Math.max(maxX - minX, maxY - minY, 1);
-
-    const transform = (x: number, y: number): TrackPoint => ({
-      x: (x - minX) * scale + padding,
-      y: (maxY - y) * scale + padding,
+    drivers.forEach((driver) => {
+      map.set(Number(driver.driver_number), driver);
     });
 
-    // Downsample the track path to reduce SVG rendering work.
-    const track = referencePoints.filter(
+    return map;
+  }, [drivers]);
+
+  // Build the circuit using the available location records.
+  const mapData = useMemo(() => {
+    if (points.length < 2) return null;
+
+    const groups = new Map<number, LocationPoint[]>();
+
+    for (const point of points) {
+      if (
+        !Number.isFinite(point.x) ||
+        !Number.isFinite(point.y) ||
+        !Number.isFinite(point.driver_number)
+      ) {
+        continue;
+      }
+
+      const driverNumber = Number(position.driverNumber);
+      const group = groups.get(driverNumber) ?? [];
+
+      group.push(point);
+      groups.set(driverNumber, group);
+    }
+
+    // Pick the driver with the most location records.
+    const referencePoints = [...groups.values()].sort(
+      (a, b) => b.length - a.length
+    )[0];
+
+    if (!referencePoints || referencePoints.length < 2) {
+      return null;
+    }
+
+    const sorted = [...referencePoints].sort(
+      (a, b) => Date.parse(a.date) - Date.parse(b.date)
+    );
+
+    const minX = Math.min(...sorted.map((point) => point.x));
+    const maxX = Math.max(...sorted.map((point) => point.x));
+    const minY = Math.min(...sorted.map((point) => point.y));
+    const maxY = Math.max(...sorted.map((point) => point.y));
+
+    const rangeX = Math.max(maxX - minX, 1);
+    const rangeY = Math.max(maxY - minY, 1);
+
+    const scale =
+      (VIEW_SIZE - PADDING * 2) / Math.max(rangeX, rangeY);
+
+    const transform = (x: number, y: number): MapPoint => ({
+      x: (x - minX) * scale + PADDING,
+      y: (maxY - y) * scale + PADDING,
+    });
+
+    // Downsample only for drawing performance.
+    const sampled = sorted.filter(
       (_, index) => index % 4 === 0
     );
 
-    const path = track
+    // Always include the final record.
+    const lastPoint = sorted[sorted.length - 1];
+
+    if (sampled[sampled.length - 1] !== lastPoint) {
+      sampled.push(lastPoint);
+    }
+
+    const path = sampled
       .map((point, index) => {
         const transformed = transform(point.x, point.y);
+
         return `${index === 0 ? "M" : "L"} ${transformed.x} ${transformed.y}`;
       })
       .join(" ");
 
-    return {
-      path,
-      transform,
-      width: 1100,
-      height: 1100,
-    };
-  }, [points, referenceDriver]);
+    return { path, transform };
+  }, [points]);
 
-  // Convert replay positions into SVG coordinates.
-  const dots = useMemo(() => {
+  // Transform replay positions and attach team colors.
+  const driverPositions = useMemo(() => {
     if (!mapData) return [];
 
-    return positions.map((position) => ({
-      driverNumber: position.driverNumber,
-      ...mapData.transform(position.x, position.y),
-    }));
-  }, [positions, mapData]);
+    const uniquePositions = new Map<number, RenderedPosition>();
 
-  const followDriver = (driverNumber: number) => {
-    const dot = dots.find(
-      (item) => item.driverNumber === driverNumber
-    );
+    for (const position of positions) {
+      const driverNumber = Number(position.driver_number);
 
-    if (!dot || !mapData) return;
+      if (
+        !Number.isFinite(driverNumber) ||
+        !Number.isFinite(position.x) ||
+        !Number.isFinite(position.y)
+      ) {
+        continue;
+      }
 
-    const nextZoom = 3;
-
-    setZoom(nextZoom);
-    setOffset({
-      x: dot.x - mapData.width / (2 * nextZoom),
-      y: dot.y - mapData.height / (2 * nextZoom),
-    });
-
-    setIsFollowing(true);
-  };
-
-  // Follow the selected driver as its position changes.
-  useEffect(() => {
-    if (selectedDriver === null || !mapData) return;
-
-    if (previousDriver.current !== selectedDriver) {
-      previousDriver.current = selectedDriver;
-      setIsFollowing(true);
-    }
-
-    if (isFollowing) {
-      const dot = dots.find(
-        (item) => item.driverNumber === selectedDriver
+      const transformed = mapData.transform(
+        position.x,
+        position.y
       );
 
-      if (dot) {
-        setOffset({
-          x: dot.x - mapData.width / (2 * zoom),
-          y: dot.y - mapData.height / (2 * zoom),
-        });
-      }
+      const driver = driverMap.get(driverNumber);
+
+      uniquePositions.set(driverNumber, {
+        driverNumber,
+        x: transformed.x,
+        y: transformed.y,
+        color: normalizeTeamColor(driver?.team_colour),
+      });
     }
-  }, [selectedDriver, dots, mapData, isFollowing, zoom]);
+
+    return Array.from(uniquePositions.values());
+  }, [positions, mapData, driverMap]);
+
+  // Follow the selected driver.
+  useEffect(() => {
+    if (!isFollowing || selectedDriver === null) return;
+
+    const selectedPosition = driverPositions.find(
+      (position) => position.driverNumber === selectedDriver
+    );
+
+    if (!selectedPosition) return;
+
+    setOffset({
+      x: VIEW_SIZE / 2 - selectedPosition.x * zoom,
+      y: VIEW_SIZE / 2 - selectedPosition.y * zoom,
+    });
+  }, [driverPositions, selectedDriver, zoom, isFollowing]);
+
+  const handleWheel = (event: WheelEvent<SVGSVGElement>) => {
+    event.preventDefault();
+    setIsFollowing(false);
+
+    const rect = event.currentTarget.getBoundingClientRect();
+
+    const mouseX =
+      ((event.clientX - rect.left) / rect.width) * VIEW_SIZE;
+
+    const mouseY =
+      ((event.clientY - rect.top) / rect.height) * VIEW_SIZE;
+
+    const nextZoom = Math.min(
+      Math.max(
+        zoom * (event.deltaY < 0 ? 1.15 : 1 / 1.15),
+        0.5
+      ),
+      8
+    );
+
+    const ratio = nextZoom / zoom;
+
+    setOffset((current) => ({
+      x: mouseX - (mouseX - current.x) * ratio,
+      y: mouseY - (mouseY - current.y) * ratio,
+    }));
+
+    setZoom(nextZoom);
+  };
+
+  const handlePointerDown = (
+    event: PointerEvent<SVGSVGElement>
+  ) => {
+    if (event.button !== 0) return;
+
+    setIsFollowing(false);
+    setIsDragging(true);
+
+    dragRef.current = {
+      x: event.clientX,
+      y: event.clientY,
+      offsetX: offset.x,
+      offsetY: offset.y,
+    };
+
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const handlePointerMove = (
+    event: PointerEvent<SVGSVGElement>
+  ) => {
+    if (!isDragging) return;
+
+    const rect = event.currentTarget.getBoundingClientRect();
+
+    const scaleX = VIEW_SIZE / rect.width;
+    const scaleY = VIEW_SIZE / rect.height;
+
+    setOffset({
+      x:
+        dragRef.current.offsetX +
+        (event.clientX - dragRef.current.x) * scaleX,
+      y:
+        dragRef.current.offsetY +
+        (event.clientY - dragRef.current.y) * scaleY,
+    });
+  };
+
+  const handlePointerUp = (
+    event: PointerEvent<SVGSVGElement>
+  ) => {
+    setIsDragging(false);
+
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
 
   const resetView = () => {
     setZoom(1);
     setOffset({ x: 0, y: 0 });
-    setIsFollowing(false);
-  };
-
-  const handleWheel = (e: WheelEvent<SVGSVGElement>) => {
-    if (!mapData) return;
-
-    e.preventDefault();
-
-    const rect = e.currentTarget.getBoundingClientRect();
-
-    const mouseX = (e.clientX - rect.left) / rect.width;
-    const mouseY = (e.clientY - rect.top) / rect.height;
-
-    const nextZoom = Math.min(
-      8,
-      Math.max(1, zoom * (e.deltaY < 0 ? 1.2 : 0.8))
-    );
-
-    const worldX = offset.x + mouseX * mapData.width / zoom;
-    const worldY = offset.y + mouseY * mapData.height / zoom;
-
-    setZoom(nextZoom);
-    setOffset({
-      x: worldX - mouseX * mapData.width / nextZoom,
-      y: worldY - mouseY * mapData.height / nextZoom,
-    });
-
-    setIsFollowing(false);
-  };
-
-  const handlePointerDown = (e: PointerEvent<SVGSVGElement>) => {
-    if (e.button !== 0) return;
-
-    setDragging(true);
-    setIsFollowing(false);
-    setLastPointer({ x: e.clientX, y: e.clientY });
-
-    e.currentTarget.setPointerCapture(e.pointerId);
-  };
-
-  const handlePointerMove = (e: PointerEvent<SVGSVGElement>) => {
-    if (!dragging || !mapData || !svgRef.current) return;
-
-    const rect = svgRef.current.getBoundingClientRect();
-
-    const dx =
-      ((e.clientX - lastPointer.x) / rect.width) *
-      (mapData.width / zoom);
-
-    const dy =
-      ((e.clientY - lastPointer.y) / rect.height) *
-      (mapData.height / zoom);
-
-    setOffset((current) => ({
-      x: current.x - dx,
-      y: current.y - dy,
-    }));
-
-    setLastPointer({ x: e.clientX, y: e.clientY });
+    setIsFollowing(true);
   };
 
   if (!mapData) {
     return (
-      <div className="h-[520px] flex items-center justify-center bg-[#101116] rounded-xl text-gray-500">
+      <div className="flex min-h-[520px] items-center justify-center rounded-xl bg-[#090d14] text-gray-400">
         Not enough location data to draw this circuit yet.
       </div>
     );
   }
 
   return (
-    <div className="bg-[#101116] border border-white/10 rounded-xl overflow-hidden">
-      <div className="flex items-center justify-between p-4 border-b border-white/10">
-        <div>
-          <h3 className="text-white font-semibold">Circuit replay</h3>
-          <p className="text-gray-500 text-xs mt-1">
-            {positions.length} drivers positioned at current replay time
-          </p>
-        </div>
+    <div className="relative h-[520px] w-full overflow-hidden rounded-xl bg-[#090d14]">
+      <div className="absolute right-4 top-4 z-10 flex gap-2">
+        <button
+          onClick={() =>
+            setZoom((current) => Math.min(current * 1.2, 8))
+          }
+          className="rounded-lg bg-[#1b2432] px-3 py-2 text-white hover:bg-[#293548]"
+        >
+          +
+        </button>
 
-        <div className="flex gap-2">
-          {!isFollowing && selectedDriver !== null && (
-            <button
-              onClick={() => followDriver(selectedDriver)}
-              className="text-xs text-gray-300 border border-white/10 rounded-lg px-3 py-2 hover:bg-white/10"
-            >
-              Follow driver
-            </button>
-          )}
+        <button
+          onClick={() =>
+            setZoom((current) => Math.max(current / 1.2, 0.5))
+          }
+          className="rounded-lg bg-[#1b2432] px-3 py-2 text-white hover:bg-[#293548]"
+        >
+          −
+        </button>
 
-          <button
-            onClick={resetView}
-            className="text-xs text-gray-400 hover:text-white border border-white/10 rounded-lg px-3 py-2"
-          >
-            Reset view
-          </button>
-        </div>
+        <button
+          onClick={resetView}
+          className="rounded-lg bg-[#1b2432] px-3 py-2 text-sm text-white hover:bg-[#293548]"
+        >
+          Reset
+        </button>
       </div>
 
       <svg
         ref={svgRef}
-        viewBox={`${offset.x} ${offset.y} ${mapData.width / zoom} ${mapData.height / zoom}`}
-        preserveAspectRatio="xMidYMid meet"
-        className="w-full h-[520px] touch-none cursor-grab active:cursor-grabbing"
+        viewBox={`0 0 ${VIEW_SIZE} ${VIEW_SIZE}`}
+        className={`h-full w-full touch-none ${
+          isDragging ? "cursor-grabbing" : "cursor-grab"
+        }`}
         onWheel={handleWheel}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        onPointerUp={() => setDragging(false)}
-        onPointerCancel={() => setDragging(false)}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
       >
-        <path
-          d={mapData.path}
-          fill="none"
-          stroke="#343944"
-          strokeWidth="30"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
+        <g
+          transform={`translate(${offset.x} ${offset.y}) scale(${zoom})`}
+        >
+          <path
+            d={mapData.path}
+            fill="none"
+            stroke="#343d4b"
+            strokeWidth="22"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
 
-        <path
-          d={mapData.path}
-          fill="none"
-          stroke="#a1a1aa"
-          strokeWidth="3"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
+          <path
+            d={mapData.path}
+            fill="none"
+            stroke="#a8b0bd"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
 
-        {dots.map((dot) => {
-          const driver = drivers.find(
-            (d) => d.driver_number === dot.driverNumber
-          );
+          {driverPositions.map((position) => {
+            const selected =
+              position.driverNumber === selectedDriver;
 
-          if (!driver) return null;
+            return (
+              <g
+                key={position.driverNumber}
+                className="cursor-pointer"
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={() => {
+                  onDriverSelect(position.driverNumber);
+                  setIsFollowing(true);
+                }}
+              >
+                {selected && (
+                  <circle
+                    cx={position.x}
+                    cy={position.y}
+                    r="13"
+                    fill="none"
+                    stroke="#ffffff"
+                    strokeWidth="2"
+                  />
+                )}
 
-          const active = selectedDriver === dot.driverNumber;
-
-          return (
-            <g
-              key={dot.driverNumber}
-              onClick={(e) => {
-                e.stopPropagation();
-                onDriverSelect(dot.driverNumber);
-              }}
-              className="cursor-pointer"
-            >
-              {active && (
                 <circle
-                  cx={dot.x}
-                  cy={dot.y}
-                  r="13"
-                  fill={`#${driver.team_colour}`}
-                  opacity="0.2"
+                  cx={position.x}
+                  cy={position.y}
+                  r={selected ? 7 : 5}
+                  fill={position.color}
+                  stroke="#ffffff"
+                  strokeWidth="1.5"
                 />
-              )}
-
-              <circle
-                cx={dot.x}
-                cy={dot.y}
-                r={active ? 6 : 4}
-                fill={`#${driver.team_colour}`}
-                stroke="#ffffff"
-                strokeWidth={active ? 1.5 : 0.5}
-              />
-            </g>
-          );
-        })}
+              </g>
+            );
+          })}
+        </g>
       </svg>
     </div>
   );
